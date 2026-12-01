@@ -62,6 +62,10 @@ from combinecopy.mobile.env import is_termux
 from combinecopy.mobile.inbox import ensure_inbox_dir
 from combinecopy.mobile.provision import run_doctor, install_url_opener
 from combinecopy.prompt_pipe import PromptPipeError, read_piped_prompt
+from combinecopy.task_cli import run_task_cli
+from combinecopy.task_core import TaskContext, load_tasks, normalize_tasks, save_tasks
+from combinecopy.task_core import progress as task_progress
+from rich.markup import escape
 
 from combinecopy.settings import (
     describe_active,
@@ -305,156 +309,6 @@ def _copy_selection_notes(missing_files, search_report):
     return True
 
 
-def manage_tasks_cli(tasks_data, root_dir, max_depth, ext_filters, exclude_dirs, args, custom_rules):
-    import json
-    tasks_file = os.path.join(root_dir, ".cc_tasks.json")
-
-    while True:
-        console.print(f"\n[bold cyan]Mega Task:[/bold cyan] {tasks_data.get('mega_task_name', 'Unnamed Task')}")
-        console.print("[bold]Sub-Tasks:[/bold]")
-
-        tasks = tasks_data.get("tasks", [])
-        first_incomplete = -1
-        for i, t in enumerate(tasks):
-            status = "[green][x][/green]" if t.get("completed") else "[yellow][ ][/yellow]"
-            if not t.get("completed") and first_incomplete == -1:
-                first_incomplete = i
-            console.print(f"  {i+1}. {status} {t.get('task_name', 'Unnamed')}")
-
-        console.print("\n[dim]Enter a number to select a task, 'c <num>' to toggle completion, or 'q' to quit.[/dim]")
-        ans = console.input("[bold]Choice:[/bold] ").strip().lower()
-
-        if not ans:
-            if first_incomplete != -1:
-                ans = str(first_incomplete + 1)
-            else:
-                console.print("[yellow]All tasks completed. Exiting.[/yellow]")
-                break
-
-        if ans == 'q':
-            break
-
-        if ans.startswith('c '):
-            try:
-                idx = int(ans.split(' ')[1]) - 1
-                if 0 <= idx < len(tasks):
-                    tasks[idx]["completed"] = not tasks[idx].get("completed", False)
-                    with open(tasks_file, "w", encoding='utf-8') as f:
-                        json.dump(tasks_data, f, indent=4)
-                else:
-                    console.print("[red]Invalid task number.[/red]")
-            except:
-                console.print("[red]Invalid format. Use 'c <number>'.[/red]")
-            continue
-        try:
-            idx = int(ans) - 1
-            if 0 <= idx < len(tasks):
-                selected_task = tasks[idx]
-
-                console.print(f"\n[bold cyan]Task Sub-Prompt:[/bold cyan]\n{selected_task.get('sub_prompt', 'No prompt provided.')}")
-                
-                console.print("\n[bold cyan]Requested Files:[/bold cyan]")
-                for f in selected_task.get("files", []):
-                    console.print(f"  - [green]{f}[/green]")
-                for func in selected_task.get("functions", []):
-                    console.print(f"  - [yellow]{func.get('path')} -> {', '.join(func.get('names', []))}[/yellow]")
-                    
-                ans_mod = console.input("\n[bold yellow]Modify requested files? \\[y/N]: [/bold yellow]").strip().lower()
-
-                sel_data = {
-                    "files": selected_task.get("files", []),
-                    "functions": selected_task.get("functions", [])
-                }
-                res = resolve_selection_payload(sel_data, root_dir, max_depth, ext_filters, exclude_dirs, search_options=SearchOptions.from_args(args), function_map=getattr(args, 'function_map', False))
-                if res[0] is None:
-                    continue
-                found_files, imp_files, part_files, missing, task_search_report = res
-                
-                if ans_mod in ['y', 'yes']:
-                    from combinecopy.tui.selection import run_file_selector
-                    from combinecopy.utils import get_files_recursive
-                    with console.status("[bold green]Scanning directory structure...[/bold green]", spinner="dots"):
-                        scanned_files = get_files_recursive(root_dir, 0, max_depth, ext_filters, exclude_dirs=exclude_dirs)
-                    selected = run_file_selector(root_dir, scanned_files, ast_mode=getattr(args, 'function_map', False), preselected_files=found_files, preselected_partials=part_files)
-                    if selected is None:
-                        console.print("[bold yellow]Modification cancelled.[/bold yellow]")
-                        continue
-                    found_files, imp_files, part_files = selected
-                agent_type = "cli" if getattr(args, 'cli', False) else "default"
-                identity_val = getattr(args, 'identity', 'antigravity')
-                sys_prompt_text = get_system_prompt(agent_type=agent_type, file_cull=True, xml_mode=args.xml, consult=args.consult, custom_rules=custom_rules, rehab=args.rehab, divide=False, prune=args.prune, identity=identity_val)
-                file_context_buffer = []
-                separator = "-" * 35
-                important_set = set(imp_files) if imp_files is not None else set()
-                for file_path in found_files:
-                    rel_path = os.path.relpath(file_path, root_dir)
-                    is_important = file_path in important_set
-                    is_partial = file_path in part_files and not is_important
-
-                    # Files that are neither important (FULL) nor partial are
-                    # represented only via the AST map, not the full context.
-                    if not is_important and not is_partial:
-                        continue
-
-                    _, ext = os.path.splitext(rel_path)
-                    lang = ext.lstrip('.').lower()
-                    file_context_buffer.append(separator)
-                    file_context_buffer.append(f"FILE: {rel_path}")
-                    file_context_buffer.append(separator)
-                    file_context_buffer.append(f"```{lang}")
-                    try:
-                        content = safe_read_file(file_path)
-                        if is_partial:
-                            file_context_buffer.append(render_partial_content(content, part_files[file_path]))
-                        else:
-                            file_context_buffer.append(content)
-                    except Exception as e:
-                        file_context_buffer.append(f"[Error reading file: {e}]")
-                    file_context_buffer.append("```")
-                    file_context_buffer.append("\n")
-                if missing:
-                    file_context_buffer.append("\n--- SYSTEM NOTE: MISSING FILES ---")
-                    file_context_buffer.append("The following files were requested but could not be found or resolved:")
-                    for mfw in missing:
-                        file_context_buffer.append(f"- {mfw}")
-                    file_context_buffer.append("")
-                search_note = build_search_note(task_search_report)
-                if search_note:
-                    file_context_buffer.append(search_note)
-                    
-                if getattr(args, 'prune', False):
-                    file_context_buffer.append("\n--- SYSTEM NOTE: CONTEXT PRUNING ---")
-                    from combinecopy.prompts import get_prune
-                    file_context_buffer.append(get_prune(args.xml, identity=identity_val))
-                    file_context_buffer.append("")
-
-                file_context_str = "\n".join(file_context_buffer)
-                ast_map_str = generate_tree_string(found_files, root_dir, include_signatures=getattr(args, 'function_map', False))
-                full_text = build_prompt(
-                    user_request=selected_task.get("sub_prompt", ""),
-                    file_context=file_context_str,
-                    ast_map=ast_map_str,
-                    file_cull=True,
-                    system_prompt=sys_prompt_text,
-                    agent_type=agent_type,
-                    xml_mode=args.xml,
-                    consult=args.consult,
-                    custom_rules=custom_rules,
-                    git_diff="",
-                    rehab=args.rehab,
-                    divide=False,
-                    prune=args.prune,
-                    identity=identity_val
-                )
-
-                copy_to_clipboard(full_text)
-                console.print(f"[bold green]Payload for task '{selected_task.get('task_name')}' copied to clipboard![/bold green]")
-                break
-            else:
-                console.print("[red]Invalid task number.[/red]")
-        except ValueError:
-            console.print("[red]Invalid input.[/red]")
-
 def run_settings_commands(console, args, settings):
     """Runs --set, --unset and --get, in that order. Returns True when all succeed."""
     if args.set and not run_set(console, args.set, settings):
@@ -565,6 +419,112 @@ def _read_prompt_pipe(parser, args):
         console.print(f'[bold red]--prompt-pipe:[/bold red] {escape(str(error))}')
         sys.exit(2)
 
+def _run_apply_listener(root_dir, args, known_files=None, ignore_initial_clipboard=False):
+    """Runs the apply listener in the style apply_ui selects, and returns its result.
+
+    web_mode tracks --web-apply, never --web. --web only starts the web server,
+    and once accidentally switched on keyboard macro mode here.
+    """
+    options = {
+        'revert_mode': args.revert,
+        'ignore_initial_clipboard': ignore_initial_clipboard,
+        'web_mode': args.web_apply,
+        'tfs_mode': args.tfs,
+        'xml_mode': args.xml,
+        'consult_mode': args.consult,
+        'rehab_mode': args.rehab,
+        'rehab_journal': args.rehab_journal,
+        'mobile_mode': args.mobile,
+        'consult_transport': args.consult_transport,
+        'consult_answer_budget': args.consult_answer_budget,
+    }
+    if getattr(args, 'apply_ui', 'tui') == 'cli':
+        return run_apply_cli(root_dir, known_files, chain_mode=args.apply_chain, **options)
+    return AutoAgentApp(root_dir, known_files, **options).run()
+
+
+def _make_task_context(root_dir, max_depth, ext_filters, args, custom_rules):
+    return TaskContext(
+        root_dir=root_dir,
+        max_depth=max_depth,
+        ext_filters=ext_filters,
+        exclude_dirs=args.exclude,
+        args=args,
+        custom_rules=custom_rules or '',
+    )
+
+
+def _run_task_session(data, ctx):
+    """Hands a normalised mega task to the task manager, wiring in selection and apply."""
+    def resolve(selection_data):
+        return resolve_selection_payload(
+            selection_data, ctx.root_dir, ctx.max_depth, ctx.ext_filters, ctx.exclude_dirs,
+            search_options=SearchOptions.from_args(ctx.args),
+            function_map=bool(getattr(ctx.args, 'function_map', False)),
+        )
+
+    def apply(known_files, ignore_initial_clipboard):
+        return _run_apply_listener(ctx.root_dir, ctx.args, known_files, ignore_initial_clipboard=ignore_initial_clipboard)
+
+    run_task_cli(data, ctx, resolve, apply)
+
+
+def _start_task_division(raw_data, ctx):
+    """Saves a freshly caught TASK payload and opens the task manager on it."""
+    data = normalize_tasks(raw_data)
+    if data is None:
+        console.print('[bold red]The TASK payload held no usable sub-tasks, so nothing was saved.[/bold red]')
+        return
+    if not save_tasks(ctx.root_dir, data):
+        console.print('[bold red]Could not write .cc_tasks.json. Progress in this session will not be saved.[/bold red]')
+    count = len(data['tasks'])
+    console.print(f'[bold green]Task split payload intercepted: {count} sub-task(s).[/bold green]')
+    _run_task_session(data, ctx)
+
+
+def _handle_listener_result(result, ctx):
+    """Opens the task manager for a TASK payload, or prints the apply summary."""
+    if isinstance(result, dict) and result.get('type') == 'task_division':
+        _start_task_division(result.get('data'), ctx)
+    elif result:
+        print_auto_summary(result)
+
+
+def _open_task_manager(ctx):
+    """--tasks: opens the task manager on the saved mega task."""
+    data, error = load_tasks(ctx.root_dir)
+    if error:
+        console.print(f'[bold red]{escape(error)}[/bold red]')
+        return
+    if data is None:
+        console.print('[yellow]There is no .cc_tasks.json here. Start a split with combineCopy --divide --system.[/yellow]')
+        return
+    _run_task_session(data, ctx)
+
+
+def _offer_task_resume(ctx):
+    """--divide: offers to resume an unfinished mega task. True when the run should stop."""
+    data, error = load_tasks(ctx.root_dir)
+    if error:
+        console.print(f'[dim yellow]Warning: {escape(error)}[/dim yellow]')
+        return False
+    if data is None:
+        return False
+    done, total = task_progress(data)
+    if done >= total:
+        return False
+    name = escape(data['mega_task_name'])
+    try:
+        answer = console.input(f'[bold yellow]Found unfinished mega task {name} ({done}/{total} done). Resume? (Y/n): [/bold yellow]').strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        console.print()
+        return True
+    if answer not in ('', 'y', 'yes'):
+        return False
+    _run_task_session(data, ctx)
+    return True
+
+
 def main():
     # Rewrite `--xml off` into `--no-xml` before argparse can swallow a path.
     sys.argv[1:] = normalize_argv(sys.argv[1:])
@@ -626,6 +586,7 @@ def main():
     parser.add_argument("--consult-transport", choices=("clipboard", "file", "both"), default=None, help="How consult questions and answers travel: clipboard, file (via ~/.cc_consult), or both.")
     add_toggle("-d", "--diff", help_text="Inject current uncommitted git diff directly into the prompt context.")
     add_toggle("--divide", help_text="Enable Large Task Mode to divide complex requests into sub-tasks.")
+    parser.add_argument("--tasks", action="store_true", help="Open the task manager on .cc_tasks.json, then exit.")
     add_toggle("--prune", help_text="Send context pruning instructions with the system prompt.")
     add_toggle(
         "-m", "--mobile",
@@ -768,44 +729,17 @@ def main():
                 normalized_exts.append(ext.lower())
         ext_filters = normalized_exts
 
-    if args.divide:
-        tasks_file = os.path.join(root_dir, ".cc_tasks.json")
-        if os.path.exists(tasks_file):
-            try:
-                import json
-                with open(tasks_file, 'r', encoding='utf-8') as f:
-                    tasks_data = json.load(f)
-                if tasks_data and "tasks" in tasks_data:
-                    uncompleted = [t for t in tasks_data.get("tasks", []) if not t.get("completed")]
-                    if uncompleted:
-                        ans = console.input(f"[bold yellow]Found unfinished Mega Task '{tasks_data.get('mega_task_name', 'Unnamed')}'. Resume? [Y/n]: [/bold yellow]").strip().lower()
-                        if ans in ['', 'y', 'yes']:
-                            manage_tasks_cli(tasks_data, root_dir, max_depth, ext_filters, args.exclude, args, custom_rules)
-                            return
-            except Exception as e:
-                console.print(f"[dim yellow]Warning: Failed to read .cc_tasks.json: {e}[/dim yellow]")
+    if args.tasks:
+        _open_task_manager(_make_task_context(root_dir, max_depth, ext_filters, args, custom_rules))
+        return
+
+    if args.divide and _offer_task_resume(_make_task_context(root_dir, max_depth, ext_filters, args, custom_rules)):
+        return
 
     all_known_files = []
     if (args.auto or args.revert) and not (args.select or args.file_types or args.paths or args.system is not None or args.cli):
-        # NOTE: this previously passed web_mode=args.web, which meant --web
-        # accidentally enabled keyboard macro mode. It should track --web-apply,
-        # matching the other AutoAgentApp construction site below.
-        if getattr(args, 'apply_ui', 'tui') == 'cli':
-            result = run_apply_cli(root_dir, revert_mode=args.revert, web_mode=args.web_apply, tfs_mode=args.tfs, xml_mode=args.xml, consult_mode=args.consult, rehab_mode=args.rehab, rehab_journal=args.rehab_journal, mobile_mode=args.mobile, chain_mode=args.apply_chain, consult_transport=args.consult_transport, consult_answer_budget=args.consult_answer_budget)
-        else:
-            app = AutoAgentApp(root_dir, revert_mode=args.revert, web_mode=args.web_apply, tfs_mode=args.tfs, xml_mode=args.xml, consult_mode=args.consult, rehab_mode=args.rehab, rehab_journal=args.rehab_journal, mobile_mode=args.mobile, consult_transport=args.consult_transport, consult_answer_budget=args.consult_answer_budget)
-            result = app.run()
-        if isinstance(result, dict) and result.get("type") == "task_division":
-            data = result.get("data")
-            tasks_file = os.path.join(root_dir, ".cc_tasks.json")
-            import json
-            with open(tasks_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=4)
-            console.print("\n[bold green]Task split payload intercepted![/bold green]")
-            manage_tasks_cli(data, root_dir, max_depth, ext_filters, args.exclude, args, custom_rules)
-            return
-        elif result:
-            print_auto_summary(result)
+        result = _run_apply_listener(root_dir, args)
+        _handle_listener_result(result, _make_task_context(root_dir, max_depth, ext_filters, args, custom_rules))
         return
 
     if args.web:
@@ -1213,21 +1147,8 @@ def main():
         if args.web_apply:
             phase_name += " [WEB MACRO MODE]"
         console.print(f"\n[bold cyan]Phase: {phase_name}[/bold cyan]")
-        if getattr(args, 'apply_ui', 'tui') == 'cli':
-            result = run_apply_cli(root_dir, all_known_files, revert_mode=args.revert, ignore_initial_clipboard=True, web_mode=args.web_apply, tfs_mode=args.tfs, xml_mode=args.xml, consult_mode=args.consult, rehab_mode=args.rehab, rehab_journal=args.rehab_journal, mobile_mode=args.mobile, chain_mode=args.apply_chain, consult_transport=args.consult_transport, consult_answer_budget=args.consult_answer_budget)
-        else:
-            app = AutoAgentApp(root_dir, all_known_files, revert_mode=args.revert, ignore_initial_clipboard=True, web_mode=args.web_apply, tfs_mode=args.tfs, xml_mode=args.xml, consult_mode=args.consult, rehab_mode=args.rehab, rehab_journal=args.rehab_journal, mobile_mode=args.mobile, consult_transport=args.consult_transport, consult_answer_budget=args.consult_answer_budget)
-            result = app.run()
-        if isinstance(result, dict) and result.get("type") == "task_division":
-            data = result.get("data")
-            tasks_file = os.path.join(root_dir, ".cc_tasks.json")
-            import json
-            with open(tasks_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=4)
-            console.print("\n[bold green]Task split payload intercepted![/bold green]")
-            manage_tasks_cli(data, root_dir, max_depth, ext_filters, args.exclude, args, custom_rules)
-        elif result:
-            print_auto_summary(result)
+        result = _run_apply_listener(root_dir, args, all_known_files, ignore_initial_clipboard=True)
+        _handle_listener_result(result, _make_task_context(root_dir, max_depth, ext_filters, args, custom_rules))
 
     if zip_path_to_cleanup and os.path.exists(zip_path_to_cleanup):
         console.print()

@@ -118,6 +118,9 @@ class ApplyCliSession:
         self.last_clipboard = ""
         self.broken_json_content = ""
         self.json_error_text: str | None = None
+        # Set when a TASK payload arrives; the run loop hands it straight back
+        # so the task manager opens without waiting for 'q'.
+        self._task_handoff: dict | None = None
 
     def _read_inbound_text(self) -> str:
         if self.mobile_mode:
@@ -1003,8 +1006,8 @@ class ApplyCliSession:
             return
         exec_data, task_data, err = self._parse_payload_string(content)
         if task_data:
-            console.print("[green]Task division payload detected.[/green]")
-            self.payload = task_data
+            console.print("[green]Task division payload detected. Opening the task manager.[/green]")
+            self._task_handoff = {"type": "task_division", "data": task_data}
             return
         if exec_data:
             self._load_payload(exec_data)
@@ -1124,6 +1127,8 @@ class ApplyCliSession:
 
         elif cmd == "r":
             self.reload_inbound()
+            if self._task_handoff is not None:
+                return self._task_handoff
 
         elif cmd == "e":
             if self.json_error_text:
@@ -1183,8 +1188,16 @@ class ApplyCliSession:
         console.print(Rule("[bold blue]CLI Apply Listener[/bold blue]"))
         if self.chain_mode:
             console.print("[dim]Command chaining is on: '5m' and 'ac' work as a single entry.[/dim]")
-        console.print("[dim]Checking clipboard for execution payload...[/dim]")
-        self.reload_inbound()
+        if self.ignore_initial_clipboard and not self.mobile_mode:
+            # The clipboard still holds the prompt that was just copied. Its
+            # system instructions contain example payloads, so reading it now
+            # would report a bogus parse error.
+            console.print("[dim]Waiting for the model's payload. Copy it, then press 'r' to load it.[/dim]")
+        else:
+            console.print("[dim]Checking clipboard for execution payload...[/dim]")
+            self.reload_inbound()
+            if self._task_handoff is not None:
+                return self._task_handoff
 
         while True:
             try:
