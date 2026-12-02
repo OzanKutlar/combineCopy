@@ -853,7 +853,7 @@ def main():
             partial_files = {}
             if args.select and found_files:
                 console.print("[bold cyan]Phase: Manual File Selection[/bold cyan]")
-                selected = run_file_selector(root_dir, found_files, ast_mode=(args.file_culling and args.function_map))
+                selected = run_file_selector(root_dir, found_files, ast_mode=args.file_culling, function_map=args.function_map)
                 if selected is None:
                     console.print(Panel("Selection cancelled.", title="Cancelled", style="bold yellow"))
                     return
@@ -909,7 +909,8 @@ def main():
                     max_depth=max_depth,
                     ext_filters=ext_filters,
                     exclude_dirs=args.exclude,
-                    ast_mode=(args.file_culling and args.function_map)
+                    ast_mode=args.file_culling,
+                    function_map=args.function_map
                 )
             else:
                 app = SystemPromptApp(
@@ -921,7 +922,8 @@ def main():
                     max_depth=max_depth,
                     ext_filters=ext_filters,
                     exclude_dirs=args.exclude,
-                    ast_mode=args.file_culling
+                    ast_mode=args.file_culling,
+                    function_map=args.function_map
                 )
                 user_request_data = app.run()
             if not user_request_data:

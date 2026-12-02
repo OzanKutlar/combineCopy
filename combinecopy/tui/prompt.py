@@ -65,7 +65,8 @@ class SystemPromptApp(App):
     
     def __init__(self, root_dir: str, files: list[str], sys_prompt: str,
                  important=None, partials=None, max_depth: int = 100,
-                 ext_filters=None, exclude_dirs=None, ast_mode: bool = False):
+                 ext_filters=None, exclude_dirs=None, ast_mode: bool = False,
+                 function_map: bool = False):
         super().__init__()
         self.root_dir = root_dir
         self.files = list(files or [])
@@ -75,6 +76,7 @@ class SystemPromptApp(App):
         self.ext_filters = ext_filters
         self.exclude_dirs = exclude_dirs
         self.ast_mode = bool(ast_mode)
+        self.function_map = bool(function_map)
         # Only reported back when the selector actually returned something.
         self.selection_changed = False
         self.sys_prompt = sys_prompt
@@ -192,7 +194,9 @@ class SystemPromptApp(App):
                 scanned,
                 ast_mode=self.ast_mode,
                 preselected_files=list(self.files),
-                preselected_partials=dict(self.partials)
+                preselected_partials=dict(self.partials),
+                function_map=self.function_map,
+                preselected_important=list(self.important)
             )
 
         try:

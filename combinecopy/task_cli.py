@@ -222,9 +222,11 @@ class TaskCliSession:
         picked = run_file_selector(
             ctx.root_dir,
             scanned,
-            ast_mode=bool(getattr(ctx.args, 'function_map', False)),
+            ast_mode=bool(getattr(ctx.args, 'file_culling', False)),
             preselected_files=list(selection.found_files),
             preselected_partials=dict(selection.partial_files),
+            function_map=bool(getattr(ctx.args, 'function_map', False)),
+            preselected_important=list(selection.important_files),
         )
         if picked is None:
             console.print('[yellow]Selection cancelled; the files are unchanged.[/yellow]')
