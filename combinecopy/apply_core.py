@@ -2,7 +2,13 @@ import os
 import re
 import difflib
 import subprocess
-from combinecopy.utils import safe_read_file, detect_newline, normalize_newlines
+from combinecopy.utils import (
+    safe_read_file,
+    detect_newline,
+    normalize_newlines,
+    get_git_repo_name,
+    get_git_repo_root,
+)
 from combinecopy.vcs_tfs import tfs_checkout, tfs_add, tfs_delete, tfs_checkin
 
 
@@ -62,6 +68,103 @@ def normalize_text(text: str) -> str:
     return "\n".join(line.strip() for line in text.strip().split('\n') if line.strip())
 
 
+def _strip_repo_prefix(path: str, root_dir: str, action: str) -> tuple[str, str | None]:
+    """Strips a leading '<repo_name>/' prefix when the LLM qualifies paths with the repo name."""
+    if not path or not root_dir or not isinstance(path, str):
+        return path, None
+    repo_name = get_git_repo_name(root_dir)
+    if not repo_name:
+        return path, None
+    norm = path.replace("\\", "/")
+    if "/" not in norm:
+        return path, None
+    first_seg, rest = norm.split("/", 1)
+    if not rest or first_seg.lower() != repo_name.lower():
+        return path, None
+    full_original = os.path.join(root_dir, path)
+    full_stripped = os.path.join(root_dir, rest)
+    if action != "CREATE":
+        if not os.path.exists(full_original) and os.path.exists(full_stripped):
+            return rest, f"Stripped repository prefix '{first_seg}/' from path ('{path}' -> '{rest}')."
+        return path, None
+    try:
+        top_entries = set(os.listdir(root_dir))
+    except OSError:
+        top_entries = set()
+    if first_seg not in top_entries:
+        return rest, f"Stripped repository prefix '{first_seg}/' from new file path ('{path}' -> '{rest}')."
+    return path, None
+
+
+def _score_payload_paths(payload: dict, root_dir: str) -> int:
+    """Counts how many existing-file targets in payload resolve under root_dir."""
+    score = 0
+    for f in payload.get("files", []):
+        if not isinstance(f, dict):
+            continue
+        action = str(f.get("action", "modify")).lower()
+        path = f.get("path")
+        if action in ("command", "create") or not isinstance(path, str) or not path:
+            continue
+        stripped, _ = _strip_repo_prefix(path, root_dir, action.upper())
+        if os.path.exists(os.path.join(root_dir, path)) or os.path.exists(os.path.join(root_dir, stripped)):
+            score += 1
+    return score
+
+
+def select_execution_payload(
+    payloads: list[dict],
+    root_dir: str,
+) -> tuple[dict | None, str | None, str | None]:
+    """Selects the best matching EXECUTION payload for root_dir.
+
+    Returns (chosen_payload, info_message, warning_message).
+    """
+    valid = [
+        p for p in (payloads or [])
+        if isinstance(p, dict) and p.get("phase") == "EXECUTION" and "files" in p
+    ]
+    if not valid:
+        return None, None, None
+
+    current_repo = get_git_repo_name(root_dir)
+
+    if len(valid) == 1:
+        chosen = valid[0]
+        target_repo = str(chosen.get("repository") or "").strip()
+        warn = None
+        if current_repo and target_repo and target_repo.lower() != current_repo.lower():
+            warn = f"Payload targets repository '{target_repo}', but current repository is '{current_repo}'."
+        return chosen, None, warn
+
+    if current_repo:
+        for idx, payload in enumerate(valid):
+            target_repo = str(payload.get("repository") or "").strip()
+            if target_repo and target_repo.lower() == current_repo.lower():
+                info = f"Matched repository '{current_repo}' (payload {idx + 1} of {len(valid)})."
+                return payload, info, None
+
+    scored = [(idx, _score_payload_paths(p, root_dir), p) for idx, p in enumerate(valid)]
+    scored.sort(key=lambda item: item[1], reverse=True)
+    if scored[0][1] > 0 and (len(scored) == 1 or scored[0][1] > scored[1][1]):
+        idx, _, best = scored[0]
+        target_repo = str(best.get("repository") or "").strip()
+        repo_hint = f" ('{target_repo}')" if target_repo else ""
+        info = f"Selected payload {idx + 1} of {len(valid)}{repo_hint} based on matching local files."
+        warn = None
+        if current_repo and target_repo and target_repo.lower() != current_repo.lower():
+            warn = f"Selected payload targets '{target_repo}', but current repository is '{current_repo}'."
+        return best, info, warn
+
+    repos_listed = [str(p.get("repository") or f"payload #{i + 1}") for i, p in enumerate(valid)]
+    warn = (
+        f"Found {len(valid)} EXECUTION payloads ({', '.join(repos_listed)}) "
+        f"but none matched current repository '{current_repo or os.path.basename(root_dir)}'. "
+        f"Loaded payload #1."
+    )
+    return valid[0], None, warn
+
+
 def validate_file_obj(file_obj: dict, root_dir: str, known_files: list[str] | None = None, web_mode: bool = False, status_callback=None) -> None:
     """Validates a file object from an execution payload, identifying errors, fuzzy matches, or partial matches."""
     action = file_obj.get("action", "modify").upper()
@@ -73,6 +176,12 @@ def validate_file_obj(file_obj: dict, root_dir: str, known_files: list[str] | No
         return
 
     path = file_obj.get("path", "unknown")
+    stripped_path, strip_warn = _strip_repo_prefix(path, root_dir, action)
+    if strip_warn:
+        file_obj["path"] = stripped_path
+        path = stripped_path
+        if strip_warn not in file_obj.setdefault("_warnings", []):
+            file_obj["_warnings"].append(strip_warn)
     full_path = os.path.join(root_dir, path)
     errors = []
     if "_revert_error" in file_obj:
@@ -203,94 +312,179 @@ def _run_git(args: list[str], root_dir: str) -> tuple[int, str, str]:
 
 
 def _normalize_rel(path: str) -> str:
-    """Payload paths may use either separator; git always reports forward slashes."""
-    return path.replace("\\", "/").strip()
+    """Normalizes a relative path for set lookups against git output."""
+    cleaned = os.path.normpath(path.strip()).replace("\\", "/")
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lower() if os.name == "nt" else cleaned
 
 
-def _git_tracked(root_dir: str, paths: list[str]) -> set[str]:
-    """Returns the subset of paths git already holds in its index.
+def _to_repo_relative(root_dir: str, repo_root: str, path: str) -> tuple[str | None, str | None]:
+    """Maps a path under root_dir to a forward-slash path relative to repo_root.
 
-    This queries the index rather than the working tree, so it answers
-    correctly for a file that has just been deleted from disk.
+    Returns (repo_rel, skip_reason). Paths outside repo_root or inside a nested
+    git repository return (None, reason).
     """
+    abs_path = os.path.abspath(os.path.join(root_dir, path))
+    abs_repo = os.path.abspath(repo_root)
+    try:
+        common = os.path.commonpath([abs_repo, abs_path])
+    except ValueError:
+        return None, "outside this git repository"
+    if os.path.normcase(common) != os.path.normcase(abs_repo):
+        return None, "outside this git repository"
+
+    curr = os.path.dirname(abs_path) if not os.path.isdir(abs_path) else abs_path
+    for _ in range(256):
+        if os.path.normcase(curr) == os.path.normcase(abs_repo):
+            break
+        if os.path.exists(os.path.join(curr, ".git")):
+            return None, "inside a nested git repository"
+        parent = os.path.dirname(curr)
+        if parent == curr:
+            break
+        curr = parent
+
+    rel = os.path.relpath(abs_path, abs_repo).replace("\\", "/")
+    if rel == "." or rel.startswith("../"):
+        return None, "outside this git repository"
+    return rel, None
+
+
+def _git_tracked(repo_root: str, paths: list[str]) -> set[str]:
+    """Returns the subset of repo-relative paths git already holds in its index."""
     if not paths:
         return set()
-    code, out, _ = _run_git(["ls-files", "-z", "--"] + paths, root_dir)
+    code, out, _ = _run_git(["ls-files", "-z", "--"] + paths, repo_root)
     if code != 0:
         return set()
     return {_normalize_rel(p) for p in out.split("\u0000") if p.strip()}
 
 
-def _git_ignored(root_dir: str, paths: list[str]) -> set[str]:
-    """Returns the subset of paths matched by an ignore rule.
+def _git_ignored(repo_root: str, paths: list[str]) -> set[str]:
+    """Returns the subset of repo-relative paths matched by an ignore rule.
 
-    check-ignore exits 1 when nothing matches, which is a normal answer and
-    not a failure. Only a fatal exit means the result is unusable.
+    check-ignore exits 1 when nothing matches. If a batch call fails (e.g. one
+    bad pathspec), falls back to per-path queries so valid ignore checks survive.
     """
     if not paths:
         return set()
-    code, out, _ = _run_git(["check-ignore", "-z", "--"] + paths, root_dir)
-    if code not in (0, 1):
-        return set()
-    return {_normalize_rel(p) for p in out.split("\u0000") if p.strip()}
+    code, out, _ = _run_git(["check-ignore", "-z", "--"] + paths, repo_root)
+    if code in (0, 1):
+        return {_normalize_rel(p) for p in out.split("\u0000") if p.strip()}
 
-
-def classify_paths_for_staging(root_dir: str, paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
-    """Splits paths into (stageable, skipped), where skipped is [(path, reason)].
-
-    A path git cannot possibly accept would abort the whole `git add`, so it is
-    identified here and dropped rather than allowed to fail the commit.
-    """
-    stageable: list[str] = []
-    skipped: list[tuple[str, str]] = []
-    if not paths:
-        return stageable, skipped
-
-    tracked = _git_tracked(root_dir, paths)
-    ignored = _git_ignored(root_dir, paths)
-
+    ignored: set[str] = set()
     for path in paths:
-        key = _normalize_rel(path)
-        exists = os.path.exists(os.path.join(root_dir, path))
+        p_code, p_out, _ = _run_git(["check-ignore", "-z", "--", path], repo_root)
+        if p_code == 0:
+            ignored.update(_normalize_rel(p) for p in p_out.split("\u0000") if p.strip())
+    return ignored
+
+
+def _classify_for_repo(
+    root_dir: str,
+    repo_root: str,
+    paths: list[str],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Splits paths into ([(orig_path, repo_rel)], [(orig_path, reason)])."""
+    candidates: list[tuple[str, str]] = []
+    skipped: list[tuple[str, str]] = []
+    for path in paths:
+        if not path or not isinstance(path, str):
+            continue
+        repo_rel, reason = _to_repo_relative(root_dir, repo_root, path)
+        if repo_rel is None:
+            skipped.append((path, reason or "outside this git repository"))
+        else:
+            candidates.append((path, repo_rel))
+
+    if not candidates:
+        return [], skipped
+
+    repo_paths = [repo_rel for _, repo_rel in candidates]
+    tracked = _git_tracked(repo_root, repo_paths)
+    ignored = _git_ignored(repo_root, repo_paths)
+
+    stageable: list[tuple[str, str]] = []
+    for orig_path, repo_rel in candidates:
+        key = _normalize_rel(repo_rel)
+        exists = os.path.exists(os.path.join(repo_root, repo_rel))
         is_tracked = key in tracked
         is_ignored = key in ignored
 
         if exists:
-            # Tracking beats an ignore rule: a file already in the index stays
-            # stageable even if a newly written .gitignore now covers it.
             if is_ignored and not is_tracked:
-                skipped.append((path, "ignored by .gitignore and never tracked"))
+                skipped.append((orig_path, "ignored by .gitignore and never tracked"))
             else:
-                stageable.append(path)
+                stageable.append((orig_path, repo_rel))
         elif is_tracked:
-            # Gone from disk but present in the index: this is the deletion.
-            stageable.append(path)
+            stageable.append((orig_path, repo_rel))
         else:
-            skipped.append((path, "never tracked, so there is no deletion to stage"))
+            skipped.append((orig_path, "never tracked, so there is no deletion to stage"))
 
     return stageable, skipped
 
 
+def classify_paths_for_staging(root_dir: str, paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Splits paths into (stageable, skipped), where skipped is [(path, reason)]."""
+    if not paths:
+        return [], []
+    repo_root = get_git_repo_root(root_dir)
+    if not repo_root:
+        return [], [(p, "not inside a git repository") for p in paths if p]
+    stageable_pairs, skipped = _classify_for_repo(root_dir, repo_root, paths)
+    return [orig for orig, _ in stageable_pairs], skipped
+
+
+def _stage_paths(repo_root: str, stageable_pairs: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """Stages repo-relative paths, falling back to per-path staging on batch error."""
+    repo_paths = [repo_rel for _, repo_rel in stageable_pairs]
+    code, _, _ = _run_git(["add", "-A", "--"] + repo_paths, repo_root)
+    if code == 0:
+        return repo_paths, []
+
+    staged: list[str] = []
+    warnings: list[str] = []
+    for orig_path, repo_rel in stageable_pairs:
+        p_code, p_out, p_err = _run_git(["add", "-A", "--", repo_rel], repo_root)
+        if p_code == 0:
+            staged.append(repo_rel)
+        else:
+            detail = (p_err or p_out).strip()
+            warnings.append(f"Skipped '{orig_path}': git add failed ({detail}).")
+    return staged, warnings
+
+
 def commit_git(root_dir: str, msg: str, paths_to_stage: list[str]) -> tuple[str | None, list[str], str | None]:
     """Stages and commits files via Git. Returns (commit_hash, warnings, error_msg)."""
-    stageable, skipped = classify_paths_for_staging(root_dir, paths_to_stage)
+    repo_root = get_git_repo_root(root_dir)
+    if not repo_root:
+        return None, [], "Git error: current directory is not inside a Git repository."
+
+    stageable_pairs, skipped = _classify_for_repo(root_dir, repo_root, paths_to_stage)
     warnings = [f"Skipped '{path}': {reason}." for path, reason in skipped]
 
-    if not stageable:
-        return None, warnings, "Git error: none of the applied paths could be staged."
+    if not stageable_pairs:
+        warnings.append("No git-tracked changes to commit.")
+        return None, warnings, None
 
-    # -A stages deletions of tracked files; -- stops a leading-dash path from
-    # being read as a flag.
-    code, out, err = _run_git(["add", "-A", "--"] + stageable, root_dir)
-    if code != 0:
-        return None, warnings, f"Git error: git add failed: {(err or out).strip()}"
+    staged, add_warnings = _stage_paths(repo_root, stageable_pairs)
+    warnings.extend(add_warnings)
+    if not staged:
+        warnings.append("No git-tracked changes could be staged for commit.")
+        return None, warnings, None
 
-    code, out, err = _run_git(["commit", "-m", msg], root_dir)
+    diff_code, _, _ = _run_git(["diff", "--cached", "--quiet"], repo_root)
+    if diff_code == 0:
+        warnings.append("No staged git changes to commit (files matched HEAD or were ignored).")
+        return None, warnings, None
+
+    code, out, err = _run_git(["commit", "-m", msg], repo_root)
     if code != 0:
         return None, warnings, f"Git error: git commit failed: {(err or out).strip()}"
 
     commit_hash = ""
-    code, out, _ = _run_git(["rev-parse", "HEAD"], root_dir)
+    code, out, _ = _run_git(["rev-parse", "HEAD"], repo_root)
     if code == 0:
         commit_hash = out.strip()
     return commit_hash, warnings, None

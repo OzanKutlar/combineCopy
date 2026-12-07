@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 from combinecopy.prompts import build_prompt, get_prune, get_system_prompt
 from combinecopy.selection_search import build_search_note
-from combinecopy.utils import generate_tree_string, render_partial_content, safe_read_file
+from combinecopy.utils import generate_tree_string, get_git_repo_name, render_partial_content, safe_read_file
 
 TASKS_FILENAME = '.cc_tasks.json'
 STATUS_PENDING = 'pending'
@@ -223,6 +223,7 @@ def build_task_prompt(task, selection, ctx):
         git_diff='',
         divide=False,
         tfs_mode=bool(getattr(ctx.args, 'tfs', False)),
+        repo_name=get_git_repo_name(ctx.root_dir),
         **options,
     )
 

@@ -113,6 +113,7 @@ EXECUTION_DEFAULT = r"""EXECUTION: Write code, make changes, and implement your 
 
 {
   "phase": "EXECUTION",
+  "repository": "Optional: target repository name (required when editing multiple repositories).",
   "markdown": "Your explanations, thoughts, and conversational text formatted in standard markdown.",
   "commit_message": "Conventional git commit message detailing the changes.",
   "files": [
@@ -165,13 +166,15 @@ EXECUTION_DEFAULT = r"""EXECUTION: Write code, make changes, and implement your 
 3. **CRITICAL JSON FORMATTING**: You MUST properly escape all internal double quotes (`\"`) and backslashes (`\\`) inside your string values.
    DANGER: JSX/HTML attributes like `className="flex"` MUST be written as `className=\"flex\"` inside JSON strings.
    DANGER: `href="#"` MUST be `href=\"#\"`. Failing to escape quotes will critically break the JSON parser.
-4. **Error Recovery**: If the user provides an error regarding a specific file modification (e.g., a search/replace mismatch or JSON syntax error), your next EXECUTION payload must contain ONLY the file that needs correction. Do not re-include other files from the previous payload."""
+4. **Error Recovery**: If the user provides an error regarding a specific file modification (e.g., a search/replace mismatch or JSON syntax error), your next EXECUTION payload must contain ONLY the file that needs correction. Do not re-include other files from the previous payload.
+5. **Multiple Repositories**: If the context includes files from multiple repositories (marked with `REPOSITORY: <name>` headers) and you are making changes across more than one repository, you MUST output a separate EXECUTION JSON payload for each repository in the same message (each wrapped in its own ```json code block). Set `"repository"` to the exact repository name in each payload, and keep all `path` values relative to that repository's root."""
 
 EXECUTION_DEFAULT_XML = r"""EXECUTION: Write code, make changes, and implement your design. **CRITICAL: You must output your entire response strictly in pure XML format, wrapped in a markdown code block (i.e., use ```xml and ```).** The downstream automated agent relies on this exact schema:
 
 ```xml
 <antigravity_payload>
   <phase>EXECUTION</phase>
+  <repository>Optional: target repository name (required when editing multiple repositories)</repository>
   <markdown>Your explanations, thoughts, and conversational text formatted in standard markdown.</markdown>
   <commit_message>Conventional git commit message detailing the changes.</commit_message>
   <files>
@@ -282,13 +285,15 @@ EXECUTION_CLI = r"""EXECUTION: Write code, make changes, and implement your desi
 **Execution Constraints:** 1. You must explicitly define boundaries for the downstream agent.
 2. You can use CLI tools by emitting a "command" action in the JSON payload. Restrict your actions purely to file creation, modification, deletion, and command execution via the JSON payload above.
 3. **CRITICAL JSON FORMATTING**: You MUST properly escape all internal double quotes (`\"`) and backslashes (`\\`) inside your string values (e.g., HTML attributes like `class=\"flex\"` or regex patterns). Failing to escape quotes will break the JSON parser.
-4. **Error Recovery**: If the user provides an error regarding a specific file modification (e.g., a search/replace mismatch or JSON syntax error), your next EXECUTION payload must contain ONLY the file that needs correction. Do not re-include other files from the previous payload."""
+4. **Error Recovery**: If the user provides an error regarding a specific file modification (e.g., a search/replace mismatch or JSON syntax error), your next EXECUTION payload must contain ONLY the file that needs correction. Do not re-include other files from the previous payload.
+5. **Multiple Repositories**: If the context includes files from multiple repositories (marked with `REPOSITORY: <name>` headers) and you are making changes across more than one repository, you MUST output a separate EXECUTION JSON payload for each repository in the same message (each wrapped in its own ```json code block). Set `"repository"` to the exact repository name in each payload, and keep all `path` values relative to that repository's root."""
 
 EXECUTION_CLI_XML = r"""EXECUTION: Write code, make changes, and implement your design. **CRITICAL: You must output your entire response strictly in pure XML format, wrapped in a markdown code block (i.e., use ```xml and ```).** The downstream automated agent relies on this exact schema:
 
 ```xml
 <antigravity_payload>
   <phase>EXECUTION</phase>
+  <repository>Optional: target repository name (required when editing multiple repositories)</repository>
   <markdown>Your explanations, thoughts, and conversational text formatted in standard markdown.</markdown>
   <commit_message>Conventional git commit message detailing the changes.</commit_message>
   <files>
@@ -881,10 +886,14 @@ def get_user_prompt(text: str, reminder: bool = False) -> str:
     header = "--- USER REQUEST (Reminder) ---" if reminder else "--- USER REQUEST ---"
     return f"{header}\n{text}"
 
-def get_ast(ast_map: str) -> str:
+def get_ast(ast_map: str, repo_name: str | None = None) -> str:
+    if repo_name:
+        return f"--- DIRECTORY AST MAP ---\nREPOSITORY: {repo_name}\n\n{ast_map}"
     return f"--- DIRECTORY AST MAP ---\n{ast_map}"
 
-def get_file_context(file_context: str) -> str:
+def get_file_context(file_context: str, repo_name: str | None = None) -> str:
+    if repo_name:
+        return f"--- FILE CONTEXT ---\nREPOSITORY: {repo_name}\n\n{file_context}"
     return f"--- FILE CONTEXT ---\n{file_context}"
 def get_system_prompt_important(agent_type: str = "default", xml_mode: bool = False, divide: bool = False, consult: bool = False) -> str:
     mode_name = "XML" if xml_mode else "JSON"
@@ -944,7 +953,8 @@ def build_prompt(
     divide: bool = False,
     prune: bool = False,
     tfs_mode: bool = False,
-    identity: str = "antigravity"
+    identity: str = "antigravity",
+    repo_name: str | None = None
 ) -> str:
     parts = []
     
@@ -952,10 +962,10 @@ def build_prompt(
         parts.append(get_user_prompt(user_request))
         
     if file_cull and ast_map:
-        parts.append(get_ast(ast_map))
+        parts.append(get_ast(ast_map, repo_name=repo_name))
         
     if file_context:
-        parts.append(get_file_context(file_context))
+        parts.append(get_file_context(file_context, repo_name=repo_name))
         
     if git_diff:
         parts.append(get_git_diff(git_diff, tfs_mode=tfs_mode))

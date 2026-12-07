@@ -34,7 +34,8 @@ from combinecopy.utils import (
     display_summary,
     copy_to_clipboard,
     copy_file_to_clipboard,
-    render_partial_content
+    render_partial_content,
+    get_git_repo_name,
 )
 from combinecopy.selection_search import (
     SearchContext,
@@ -877,7 +878,8 @@ def main():
                 console.print(Panel("Large copy operation cancelled.", title="Cancelled", style="bold yellow"))
                 return
     
-        display_summary(root_dir, max_depth, ext_filters, batch_count, total_files)
+        repo_name = get_git_repo_name(root_dir)
+        display_summary(root_dir, max_depth, ext_filters, batch_count, total_files, repo_name=repo_name)
         agent_type = "cli" if args.cli else "default"
 
         user_request_data = None
@@ -1071,28 +1073,32 @@ def main():
                             divide=args.divide,
                             prune=args.prune,
                             tfs_mode=args.tfs,
-                            identity=args.identity
+                            identity=args.identity,
+                            repo_name=repo_name,
                         )
                     else:
                         parts = []
                         if batch_num == 1 and user_request_data:
                             parts.append(get_user_prompt(user_request_data["request"]))
                             if ast_map_str:
-                                parts.append(get_ast(ast_map_str))
+                                parts.append(get_ast(ast_map_str, repo_name=repo_name))
                             if file_context_str:
-                                parts.append(get_file_context(file_context_str))
+                                parts.append(get_file_context(file_context_str, repo_name=repo_name))
                             if git_diff_text:
                                 parts.append(get_git_diff(git_diff_text, tfs_mode=args.tfs))
                             parts.append(get_user_prompt(user_request_data["request"]))
                             parts.append(f"--- SYSTEM INSTRUCTIONS ---\n{user_request_data['system']}")
                         else:
                             if batch_num == 1 and ast_map_str:
-                                parts.append(get_ast(ast_map_str))
+                                parts.append(get_ast(ast_map_str, repo_name=repo_name))
                                 if file_context_str:
-                                    parts.append(get_file_context(file_context_str))
+                                    parts.append(get_file_context(file_context_str, repo_name=repo_name))
                             else:
                                 if file_context_str:
-                                    parts.append(file_context_str)
+                                    if repo_name:
+                                        parts.append(f"REPOSITORY: {repo_name}\n\n{file_context_str}")
+                                    else:
+                                        parts.append(file_context_str)
                             if batch_num == 1 and git_diff_text:
                                 parts.append(get_git_diff(git_diff_text, tfs_mode=args.tfs))
                         if batch_num == batch_count and user_request_data:

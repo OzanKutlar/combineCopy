@@ -9,7 +9,7 @@ from rich.panel import Panel
 from combinecopy.utils import (
     get_files_recursive, safe_read_file, intelligent_json_fix, 
     generate_tree_string, console, print_auto_summary, compute_new_text,
-    detect_newline
+    detect_newline, get_git_repo_name
 )
 from combinecopy.prompts import build_prompt
 from combinecopy.apply_core import commit_git, write_text_preserving
@@ -120,7 +120,8 @@ def generate():
         file_cull=True,
         system_prompt="",
         agent_type="default",
-        identity=identity_val
+        identity=identity_val,
+        repo_name=get_git_repo_name(ROOT_DIR),
     )
 
     return jsonify({"prompt": prompt})
