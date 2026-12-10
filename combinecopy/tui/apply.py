@@ -48,6 +48,7 @@ from combinecopy.apply_core import (
     find_partial_matches,
     normalize_text,
     validate_file_obj,
+    select_execution_payload,
     commit_git,
     commit_tfs,
 )
@@ -1153,26 +1154,35 @@ class AutoAgentApp(App):
             # Check XML first
             if '_payload>' in content:
                 xml_blocks = extract_xml_from_text(content)
+                xml_exec_payloads = []
                 for xml_str in xml_blocks:
                     data = parse_xml_to_dict(xml_str)
                     if data:
                         if data.get("phase") == "EXECUTION" and "files" in data:
-                            self.load_payload(data)
-                            return
+                            xml_exec_payloads.append(data)
                         elif data.get("phase") == "TASK" and "tasks" in data:
                             self.exit({"type": "task_division", "data": data})
                             return
+                if xml_exec_payloads:
+                    chosen, info_msg, warn_msg = select_execution_payload(xml_exec_payloads, self.root_dir)
+                    if info_msg:
+                        self.notify(escape(info_msg), title="Repository", severity="information")
+                    if warn_msg:
+                        self.notify(escape(warn_msg), title="Repository", severity="warning")
+                    self.load_payload(chosen)
+                    return
                             
             # Fallback to JSON
             if '"phase":' in content and ('"EXECUTION"' in content or '"CONSULT"' in content or '"TASK"' in content):
                 json_blocks = extract_json_from_text(content)
+                json_exec_payloads = []
+                last_json_error = None
                 for json_str in json_blocks:
                     try:
                         data = json.loads(json_str)
                         if isinstance(data, dict):
                             if data.get("phase") == "EXECUTION" and "files" in data:
-                                self.load_payload(data)
-                                return
+                                json_exec_payloads.append(data)
                             elif data.get("phase") == "TASK" and "tasks" in data:
                                 self.exit({"type": "task_division", "data": data})
                                 return
@@ -1181,13 +1191,23 @@ class AutoAgentApp(App):
                         if fixed_data and isinstance(fixed_data, dict):
                             if fixed_data.get("phase") == "EXECUTION" and "files" in fixed_data:
                                 self.notify("Intelligently auto-fixed JSON syntax errors!", title="Auto-Fix Success", severity="info")
-                                self.load_payload(fixed_data)
-                                return
+                                json_exec_payloads.append(fixed_data)
+                                continue
                         if '"EXECUTION"' in json_str and '"phase"' in json_str:
-                            self.show_json_error(e, json_str)
-                            return
+                            last_json_error = (e, json_str)
                     except Exception:
                         continue
+                if json_exec_payloads:
+                    chosen, info_msg, warn_msg = select_execution_payload(json_exec_payloads, self.root_dir)
+                    if info_msg:
+                        self.notify(escape(info_msg), title="Repository", severity="information")
+                    if warn_msg:
+                        self.notify(escape(warn_msg), title="Repository", severity="warning")
+                    self.load_payload(chosen)
+                    return
+                if last_json_error:
+                    self.show_json_error(last_json_error[0], last_json_error[1])
+                    return
         except Exception:
             pass
 
@@ -2029,7 +2049,10 @@ class AutoAgentApp(App):
         if error:
             self.notify(error, title="Error", severity="error")
         else:
-            self.notify("Changes successfully committed to Git! Closing app.", title="Success")
+            if commit_hash:
+                self.notify("Changes successfully committed to Git! Closing app.", title="Success")
+            else:
+                self.notify("No git-tracked changes to commit. Closing app.", title="Info")
             summary_data = {
                 "commit_message": msg,
                 "files": self.payload.get("files", []),

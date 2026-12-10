@@ -18,6 +18,35 @@ import pyperclip
 # Initialize Rich Console
 console = Console()
 
+
+def get_git_repo_root(directory: str) -> str | None:
+    """Returns the top-level Git repository root containing directory, or None."""
+    if not directory or not isinstance(directory, str) or not os.path.isdir(directory):
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return os.path.abspath(result.stdout.strip())
+    except Exception:
+        return None
+    return None
+
+
+def get_git_repo_name(directory: str) -> str | None:
+    """Returns the Git repository folder name if directory is inside a Git repo, else None."""
+    repo_root = get_git_repo_root(directory)
+    if not repo_root:
+        return None
+    name = os.path.basename(repo_root.rstrip("/\\"))
+    return name or None
+
 def extract_blocks(filepath: str, content: str) -> list[dict]:
     """Parses content to extract blocks (classes, functions, methods) with start and end line indices."""
     ext = os.path.splitext(filepath)[1].lower()
@@ -591,6 +620,10 @@ def parse_xml_to_dict(xml_str: str) -> dict:
         
     data = {}
     data["phase"] = get_tag_val(xml_str, "phase")
+    header_xml = _strip_tag_sections(xml_str, ("files", "markdown", "tasks", "queries"))
+    repo_name = get_tag_val(header_xml, "repository")
+    if repo_name:
+        data["repository"] = repo_name
     data["markdown"] = get_tag_val(xml_str, "markdown")
     data["commit_message"] = get_tag_val(xml_str, "commit_message")
     # Handle files
@@ -731,17 +764,11 @@ def extract_json_from_text(text: str) -> list[str]:
     code_blocks = re.findall(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
     if code_blocks:
         return code_blocks
-    # Strategy B: First { to last } (Heuristic for single payload)
-    if '"phase"' in text and any(k in text for k in ['"EXECUTION"', '"SELECT"', '"CONSULT"', '"TASK"']):
-        start_idx = text.find('{')
-        end_idx = text.rfind('}')
-        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-            results.append(text[start_idx:end_idx+1])
-            return results
 
-    # Strategy C: State machine fallback
+    # Strategy B: Balanced brace state machine (handles multiple unfenced payloads cleanly)
     idx = 0
-    while idx < len(text):
+    max_objects = 50
+    while idx < len(text) and len(results) < max_objects:
         start_idx = text.find('{', idx)
         if start_idx == -1:
             break
@@ -773,6 +800,15 @@ def extract_json_from_text(text: str) -> list[str]:
             idx = end_idx + 1
         else:
             idx = start_idx + 1
+    if results:
+        return results
+
+    # Strategy C: First { to last } fallback for a single malformed payload
+    if '"phase"' in text and any(k in text for k in ['"EXECUTION"', '"SELECT"', '"CONSULT"', '"TASK"']):
+        start_idx = text.find('{')
+        end_idx = text.rfind('}')
+        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
+            results.append(text[start_idx:end_idx+1])
     return results
 
 def intelligent_json_fix(content: str) -> tuple[dict | None, str]:
@@ -1424,7 +1460,7 @@ def print_auto_summary(result: dict) -> None:
         console.print(f"  [bold yellow]Note: Changes were applied but not committed to git.[/bold yellow]")
     console.print(Rule("[bold green]Done[/bold green]"))
 
-def display_summary(root_dir, max_depth, extensions, batch_count, total_files) -> None:
+def display_summary(root_dir, max_depth, extensions, batch_count, total_files, repo_name: str | None = None) -> None:
     """Prints a pretty table configuration summary."""
     table = Table(title="Job Configuration", box=box.ROUNDED)
     table.add_column("Setting", style="cyan", no_wrap=True)
@@ -1432,6 +1468,8 @@ def display_summary(root_dir, max_depth, extensions, batch_count, total_files) -
     
     ext_str = ", ".join(extensions) if extensions else "All (*.*)"
     table.add_row("Root Directory", root_dir)
+    if repo_name:
+        table.add_row("Repository", repo_name)
     table.add_row("Max Depth", str(max_depth))
     table.add_row("File Extensions", ext_str)
     table.add_row("Batches", str(batch_count))
@@ -1446,9 +1484,20 @@ def resolve_paths(requested_paths: set, known_files: list[str], root_dir: str) -
     
     known_rel = [os.path.relpath(f, root_dir).replace("\\", "/") for f in known_files]
     known_set = set(known_rel)
+    repo_name = get_git_repo_name(root_dir)
+    repo_prefix = f"{repo_name}/" if repo_name else ""
     
     for req in requested_paths:
         req_clean = req.replace("\\", "/")
+        if repo_prefix and req_clean not in known_set:
+            if req_clean.startswith(repo_prefix):
+                stripped = req_clean[len(repo_prefix):]
+                if stripped:
+                    req_clean = stripped
+            elif req_clean.lower().startswith(repo_prefix.lower()):
+                stripped = req_clean[len(repo_prefix):]
+                if stripped and stripped in known_set:
+                    req_clean = stripped
         # 1. Exact Match
         if req_clean in known_set:
             resolved[req] = req_clean

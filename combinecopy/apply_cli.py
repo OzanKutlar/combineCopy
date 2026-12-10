@@ -35,6 +35,7 @@ from combinecopy.utils import (
 from combinecopy.apply_core import (
     write_text_preserving,
     validate_file_obj,
+    select_execution_payload,
     commit_git,
     commit_tfs,
 )
@@ -118,6 +119,9 @@ class ApplyCliSession:
         self.last_clipboard = ""
         self.broken_json_content = ""
         self.json_error_text: str | None = None
+        # Set when a TASK payload arrives; the run loop hands it straight back
+        # so the task manager opens without waiting for 'q'.
+        self._task_handoff: dict | None = None
 
     def _read_inbound_text(self) -> str:
         if self.mobile_mode:
@@ -138,31 +142,42 @@ class ApplyCliSession:
         # XML check
         if '_payload>' in content:
             xml_blocks = extract_xml_from_text(content)
+            xml_exec_payloads = []
             for xml_str in xml_blocks:
                 data = parse_xml_to_dict(xml_str)
                 if data:
                     if data.get("phase") == "EXECUTION" and "files" in data:
-                        return data, None, None
-                    if data.get("phase") == "TASK" and "tasks" in data:
+                        xml_exec_payloads.append(data)
+                    elif data.get("phase") == "TASK" and "tasks" in data:
                         return None, data, None
+            if xml_exec_payloads:
+                chosen, info_msg, warn_msg = select_execution_payload(xml_exec_payloads, self.root_dir)
+                if info_msg:
+                    console.print(f"[cyan]ℹ {escape(info_msg)}[/cyan]")
+                if warn_msg:
+                    console.print(f"[bold yellow]⚠ {escape(warn_msg)}[/bold yellow]")
+                return chosen, None, None
 
         # JSON check
         if '"phase":' in content and ('"EXECUTION"' in content or '"TASK"' in content):
             json_blocks = extract_json_from_text(content)
+            json_exec_payloads = []
+            last_err = None
             for json_str in json_blocks:
                 try:
                     data = json.loads(json_str)
                     if isinstance(data, dict):
                         if data.get("phase") == "EXECUTION" and "files" in data:
-                            return data, None, None
-                        if data.get("phase") == "TASK" and "tasks" in data:
+                            json_exec_payloads.append(data)
+                        elif data.get("phase") == "TASK" and "tasks" in data:
                             return None, data, None
                 except json.JSONDecodeError as e:
                     fixed_data, _ = intelligent_json_fix(json_str)
                     if fixed_data and isinstance(fixed_data, dict):
                         if fixed_data.get("phase") == "EXECUTION" and "files" in fixed_data:
                             console.print("[dim green]Auto-fixed JSON syntax errors in payload.[/dim green]")
-                            return fixed_data, None, None
+                            json_exec_payloads.append(fixed_data)
+                            continue
                     if '"EXECUTION"' in json_str and '"phase"' in json_str:
                         self.broken_json_content = json_str
                         lines = json_str.split("\n")
@@ -172,7 +187,18 @@ class ApplyCliSession:
                             f"{e.msg} on line {e.lineno}, column {e.colno}\n\n"
                             f"Failing line context:\n{error_line}"
                         )
-                        return None, None, {"error": e, "raw": json_str}
+                        last_err = {"error": e, "raw": json_str}
+            if json_exec_payloads:
+                if last_err:
+                    console.print("[dim yellow]Note: Another JSON block in the message had a syntax error and was skipped.[/dim yellow]")
+                chosen, info_msg, warn_msg = select_execution_payload(json_exec_payloads, self.root_dir)
+                if info_msg:
+                    console.print(f"[cyan]ℹ {escape(info_msg)}[/cyan]")
+                if warn_msg:
+                    console.print(f"[bold yellow]⚠ {escape(warn_msg)}[/bold yellow]")
+                return chosen, None, None
+            if last_err:
+                return None, None, last_err
         return None, None, None
 
     def _load_payload(self, data: dict) -> None:
@@ -776,7 +802,10 @@ class ApplyCliSession:
             if error:
                 console.print(f"[bold red]{error}[/bold red]")
                 return None
-            console.print(f"[bold green]Changes committed to git ({commit_hash or 'HEAD'})![/bold green]")
+            if commit_hash:
+                console.print(f"[bold green]Changes committed to git ({commit_hash})![/bold green]")
+            else:
+                console.print("[yellow]No git-tracked changes needed to be committed.[/yellow]")
 
         return {
             "commit_message": msg,
@@ -1003,8 +1032,8 @@ class ApplyCliSession:
             return
         exec_data, task_data, err = self._parse_payload_string(content)
         if task_data:
-            console.print("[green]Task division payload detected.[/green]")
-            self.payload = task_data
+            console.print("[green]Task division payload detected. Opening the task manager.[/green]")
+            self._task_handoff = {"type": "task_division", "data": task_data}
             return
         if exec_data:
             self._load_payload(exec_data)
@@ -1124,6 +1153,8 @@ class ApplyCliSession:
 
         elif cmd == "r":
             self.reload_inbound()
+            if self._task_handoff is not None:
+                return self._task_handoff
 
         elif cmd == "e":
             if self.json_error_text:
@@ -1183,8 +1214,16 @@ class ApplyCliSession:
         console.print(Rule("[bold blue]CLI Apply Listener[/bold blue]"))
         if self.chain_mode:
             console.print("[dim]Command chaining is on: '5m' and 'ac' work as a single entry.[/dim]")
-        console.print("[dim]Checking clipboard for execution payload...[/dim]")
-        self.reload_inbound()
+        if self.ignore_initial_clipboard and not self.mobile_mode:
+            # The clipboard still holds the prompt that was just copied. Its
+            # system instructions contain example payloads, so reading it now
+            # would report a bogus parse error.
+            console.print("[dim]Waiting for the model's payload. Copy it, then press 'r' to load it.[/dim]")
+        else:
+            console.print("[dim]Checking clipboard for execution payload...[/dim]")
+            self.reload_inbound()
+            if self._task_handoff is not None:
+                return self._task_handoff
 
         while True:
             try:

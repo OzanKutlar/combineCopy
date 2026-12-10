@@ -144,13 +144,15 @@ class FileSelector(App):
         Binding("escape", "cancel", "Cancel"),
     ]
     TITLE = "CombineCopy — File Selector"
-    def __init__(self, root_dir: str, files: list[str], ast_mode: bool = False, preselected_files: list[str] = None, preselected_partials: dict = None):
+    def __init__(self, root_dir: str, files: list[str], ast_mode: bool = False, preselected_files: list[str] = None, preselected_partials: dict = None, function_map: bool = False, preselected_important: list[str] = None):
         super().__init__()
         self.root_dir = root_dir
         self.all_files = files
         self.search_term = ""
         self.ast_mode = ast_mode
+        self.function_map = bool(function_map)
         self.preselected_files = preselected_files
+        self.preselected_important = set(preselected_important) if preselected_important is not None else None
         self.preselected_partials = preselected_partials
         self.ignored_paths = load_ignored_paths(root_dir)
 
@@ -274,7 +276,10 @@ class FileSelector(App):
                                 file_important = False
                             elif file_path in self.preselected_files:
                                 file_state = "checked"
-                                file_important = True
+                                if self.preselected_important is not None:
+                                    file_important = file_path in self.preselected_important
+                                else:
+                                    file_important = not self.ast_mode
                             else:
                                 file_state = "unchecked"
                                 file_important = False
@@ -283,12 +288,13 @@ class FileSelector(App):
                             file_important = False
 
                     file_data = {"type": "file", "state": file_state, "important": file_important, "name": part, "path": file_path, "rel_path": path_so_far, "blocks_loaded": False, "is_ignored": is_ignored}
+                    can_expand = self.function_map or bool(self.preselected_partials and file_path in self.preselected_partials)
                     
                     try:
                         file_node = current_node.add(
                             self._make_label(part, file_state, "file", file_important, self.ast_mode, is_ignored),
                             data=file_data,
-                            allow_expand=self.ast_mode
+                            allow_expand=can_expand
                         )
                     except TypeError:
                         # Fallback for older Textual versions without `allow_expand`
@@ -296,8 +302,8 @@ class FileSelector(App):
                             self._make_label(part, file_state, "file", file_important, self.ast_mode, is_ignored),
                             data=file_data
                         )
-                        # If allow_expand isn't supported, we MUST eagerly load if ast_mode is True
-                        if self.ast_mode:
+                        # If allow_expand isn't supported, we MUST eagerly load if function blocks are enabled
+                        if can_expand:
                             file_node.data["blocks_loaded"] = True
                             blocks = get_cached_blocks(file_path, self.root_dir)
                             for idx, b in enumerate(blocks):
@@ -317,7 +323,7 @@ class FileSelector(App):
                                 )
 
                     # Eagerly load blocks if we have saved partial states to restore (e.g., during active search rebuilds) or preselected blocks
-                    if self.ast_mode and not file_node.data.get("blocks_loaded"):
+                    if can_expand and not file_node.data.get("blocks_loaded"):
                         has_saved_blocks = any(k.startswith(f"{file_path}::") for k in saved_states)
                         has_preselected_blocks = bool(self.preselected_partials and file_path in self.preselected_partials)
                         if has_saved_blocks or has_preselected_blocks:
@@ -391,6 +397,8 @@ class FileSelector(App):
         if node.data is None:
             return
         node.data["state"] = state
+        if state == "unchecked":
+            node.data["important"] = False
         node.set_label(self._make_label(node.data["name"], state, node.data["type"], node.data.get("important", False), self.ast_mode, node.data.get("is_ignored", False)))
         for child in node.children:
             self._set_state(child, state)
@@ -447,7 +455,7 @@ class FileSelector(App):
 
     def on_tree_node_expanded(self, event: Tree.NodeExpanded) -> None:
         node = event.node
-        if self.ast_mode and node.data and node.data.get("type") == "file" and not node.data.get("blocks_loaded", False):
+        if self.function_map and node.data and node.data.get("type") == "file" and not node.data.get("blocks_loaded", False):
             file_path = node.data["path"]
             file_state = node.data.get("state", "unchecked")
             is_ignored = node.data.get("is_ignored", False)
@@ -545,6 +553,8 @@ class FileSelector(App):
             return
         if node.data["type"] == "folder":
             new_state = not node.data.get("important", False)
+            if new_state:
+                self._set_state(node, "checked")
             self._set_important(node, new_state)
             self._update_parent_states(node)
         else:
@@ -593,7 +603,7 @@ class FileSelector(App):
                     if blocks:
                         partial_files[p] = blocks
                         selected_files.append(p)
-                if self.ast_mode and node.data.get("important"):
+                if self.ast_mode and node.data.get("state") != "unchecked" and node.data.get("important"):
                     important_files.append(p)
             else:
                 for child in node.children:
@@ -604,7 +614,7 @@ class FileSelector(App):
 
     def action_cancel(self) -> None:
         self.exit(None)
-def run_file_selector(root_dir: str, files: list[str], ast_mode: bool = False, preselected_files: list[str] = None, preselected_partials: dict = None):
+def run_file_selector(root_dir: str, files: list[str], ast_mode: bool = False, preselected_files: list[str] = None, preselected_partials: dict = None, function_map: bool = False, preselected_important: list[str] = None):
     """Launch the file-selector TUI. Returns selected paths, or None if cancelled."""
     try:
         loop = asyncio.get_running_loop()
@@ -621,7 +631,9 @@ def run_file_selector(root_dir: str, files: list[str], ast_mode: bool = False, p
             args_dict = {
                 "files": files,
                 "preselected_files": preselected_files,
-                "preselected_partials": preselected_partials
+                "preselected_important": preselected_important,
+                "preselected_partials": preselected_partials,
+                "function_map": function_map
             }
             with open(in_name, "w", encoding="utf-8") as f:
                 json.dump(args_dict, f)
@@ -642,7 +654,7 @@ def run_file_selector(root_dir: str, files: list[str], ast_mode: bool = False, p
                 except Exception:
                     pass
     else:
-        app = FileSelector(root_dir, files, ast_mode=ast_mode, preselected_files=preselected_files, preselected_partials=preselected_partials)
+        app = FileSelector(root_dir, files, ast_mode=ast_mode, preselected_files=preselected_files, preselected_partials=preselected_partials, function_map=function_map, preselected_important=preselected_important)
         return app.run()
 
 if __name__ == "__main__":
@@ -658,13 +670,17 @@ if __name__ == "__main__":
         if isinstance(data, dict):
             f_list = data.get("files", [])
             pre_files = data.get("preselected_files")
+            pre_important = data.get("preselected_important")
             pre_partials = data.get("preselected_partials")
+            f_map = bool(data.get("function_map", False))
         else:
             f_list = data
             pre_files = None
+            pre_important = None
             pre_partials = None
+            f_map = False
             
-        app = FileSelector(r_dir, f_list, ast_mode=a_mode, preselected_files=pre_files, preselected_partials=pre_partials)
+        app = FileSelector(r_dir, f_list, ast_mode=a_mode, preselected_files=pre_files, preselected_partials=pre_partials, function_map=f_map, preselected_important=pre_important)
         res = app.run()
         
         with open(out_path, "w", encoding="utf-8") as f_out:

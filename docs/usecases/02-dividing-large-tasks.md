@@ -1,6 +1,6 @@
 # Splitting a Sweeping Change
 
-> Flags: `--divide`, `--file-cull`, `-s`, `--system`
+> Flags: `--divide`, `--tasks`, `--file-cull`, `-s`, `--system`
 
 ## The situation
 
@@ -12,7 +12,7 @@ Asking for all of it in one go fails in three predictable ways:
 2. **Search blocks degrade.** By the eighth file the model is working from memory of code it read long ago, and its search strings stop matching.
 3. **One bad block poisons everything.** A single mismatch means a round trip that re-sends the whole payload.
 
-Large Task Mode splits the work up front, giving each piece its own conversation and its own narrow context.
+Large Task Mode splits the work up front, giving each piece its own conversation and its own narrow context. The task manager then carries you through every piece in a single session.
 
 ---
 
@@ -46,61 +46,82 @@ Copy it and run the listener:
 combineCopy --apply
 ```
 
-The listener recognises a `TASK` payload, writes it to `.cc_tasks.json` in your repository root, and drops you straight into the task manager.
+The listener recognises the `TASK` payload, saves it to `.cc_tasks.json` in your repository root, and opens the task manager straight away.
 
-## 4. Work a single task
+## 4. Meet the task manager
 
-![The task manager showing sub-tasks with checkboxes](../images/usecases/uc2-03-task-list.png)
+The task manager shows every sub-task in a table, with the overall progress in its title:
 
-Enter a number to select a task. You are shown its sub-prompt and the exact files and functions it asked for.
+| Marker | Means |
+| :--- | :--- |
+| `[ ]` | Pending |
+| `[/]` | Active: its prompt has been copied and it is being worked on |
+| `[x]` | Done |
 
-![A selected task showing its sub-prompt and requested files](../images/usecases/uc2-04-task-detail.png)
+A `>` marks the selected task. Type its number to read its sub-prompt and the files and functions it asked for. Two optional tweaks before you copy it:
 
-When asked whether to modify the requested files, answer `y` to open the file selector pre-populated with the task's own selection. This is where you add the file the model forgot, or strip out one it does not really need.
+- `f` reopens the file selector on the task's own selection. Use it to add the file the model forgot, or strip one it does not need.
+- `p` opens the sub-prompt in your editor, for when it needs rewording.
 
-## 5. Run the sub-task in a fresh chat
+## 5. Copy a task into a fresh chat
 
-The assembled payload for that single task lands on your clipboard. Paste it into a **new conversation**, not the one you planned in.
+Press **Enter**. The prompt for the selected task, or the next pending one, lands on your clipboard and the task turns `[/]`.
 
-This matters. Each sub-task carries only the context it needs, and that is the entire reason for splitting the work. Pasting it back into the planning conversation reintroduces exactly the context pressure you were trying to escape.
-
-![A sub-task pasted into a fresh conversation](../images/usecases/uc2-05-subtask-chat.png)
+Paste it into a **new conversation**, not the one you planned in. Each sub-task carries only the context it needs, and that is the entire reason for splitting the work. Pasting it back into the planning conversation reintroduces exactly the context pressure you were trying to escape.
 
 The sub-task conversation behaves like any normal run: it plans, you approve, it emits an EXECUTION payload.
 
-## 6. Apply, commit, return
+## 6. Apply without leaving
+
+Copy the EXECUTION payload and press **a** in the task manager. The apply listener opens for the active task, in whichever style `apply_ui` selects.
+
+Review the diffs, press `Shift+A` to apply them all, then `c` to commit using the model's own commit message. The commit marks the task `[x]` done, and you land back in the task list with the next pending task selected.
+
+If you leave the listener after applying but without committing, you are asked whether to mark the task done anyway.
+
+> [!TIP]
+> If you press `a` while the clipboard still holds the task prompt, the listener waits instead of reading it. Copy the payload then: the TUI picks it up on its own, and in the CLI listener you press `r`.
+
+## 7. Repeat
+
+The whole loop is Enter, paste, `a`, commit. When every task is checked off, the manager says so, and `q` finishes.
+
+---
+
+## Coming back later
+
+Progress is written to `.cc_tasks.json` after every step, so `q` or Ctrl+C is always safe. To pick up where you stopped:
 
 ```bash
-combineCopy --apply
+combineCopy --tasks
 ```
 
-Review the diffs, press `Shift+A` to apply them all, then `c` to commit using the model's own commit message. Committing between sub-tasks is worth the small effort, because it gives you a clean point to return to if a later task goes wrong.
+Running `combineCopy --divide` also notices an unfinished split and offers to resume it.
 
-## 7. Mark it done and continue
+## Command reference
 
-Back in your repository:
-
-```bash
-combineCopy --divide
-```
-
-An unfinished mega task is detected and you are offered a resume prompt.
-
-![The resume prompt on the next divide run](../images/usecases/uc2-06-resume.png)
-
-In the task manager, `c 1` toggles task 1 as complete. Pressing Enter on an empty prompt jumps straight to the first incomplete task, so the normal rhythm is: Enter, work the task, come back, `c <num>`, Enter.
-
-When every task is checked off, the manager tells you so and exits.
+| Command | Does |
+| :--- | :--- |
+| Enter / `g` | Copy the selected task, or the next pending one |
+| `g <num>` | Copy a specific task, even one that is already done |
+| `<num>` | Select a task and show its sub-prompt and files |
+| `f` | Change the files of the selected task |
+| `p` | Edit the sub-prompt of the selected task |
+| `a` | Run the apply listener for the active task |
+| `d [num]` | Toggle a task between done and pending |
+| `l` | Reprint the table |
+| `?` | Help |
+| `q` | Quit |
 
 ---
 
 ## Tips
 
 > [!NOTE]
-> `.cc_tasks.json` lives in your repository root and is plain JSON. It is safe to hand-edit if you want to reword a sub-prompt, and safe to delete if you want to abandon the split and start over.
+> `.cc_tasks.json` lives in your repository root and is plain JSON. It is safe to hand-edit, and safe to delete if you want to abandon the split and start over. Files written by older versions still load.
 
 > [!TIP]
-> For a project you will be dividing repeatedly, run `combineCopy --settings` and turn `divide` on. A bare `combineCopy` will then always look for unfinished tasks first.
+> For a project you will be dividing repeatedly, run `combineCopy --settings` and turn `divide` on. A bare `combineCopy` will then always offer to resume unfinished tasks first.
 
 > [!WARNING]
-> Sub-tasks are executed in whatever order you choose, but they are not always independent. If task 3 imports something task 1 creates, do them in that order or task 3 will be planning against code that does not exist yet.
+> Sub-tasks run in whatever order you choose, but they are not always independent. If task 3 imports something task 1 creates, do them in that order or task 3 will be planning against code that does not exist yet.

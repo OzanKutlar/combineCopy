@@ -91,7 +91,8 @@ class CliPromptSession:
 
     def __init__(self, root_dir, files, sys_prompt, editor_override=None,
                  important=None, partials=None, max_depth=100,
-                 ext_filters=None, exclude_dirs=None, ast_mode=False):
+                 ext_filters=None, exclude_dirs=None, ast_mode=False,
+                 function_map=False):
         self.root_dir = root_dir
         self.files = list(files or [])
         self.important = list(important) if important is not None else list(self.files)
@@ -102,6 +103,7 @@ class CliPromptSession:
         self.ext_filters = ext_filters
         self.exclude_dirs = exclude_dirs
         self.ast_mode = bool(ast_mode)
+        self.function_map = bool(function_map)
         # Only reported back when the selector actually returned something, so
         # a run that never touches /files behaves exactly as it did before.
         self.selection_changed = False
@@ -262,7 +264,9 @@ class CliPromptSession:
                 scanned,
                 ast_mode=self.ast_mode,
                 preselected_files=list(self.files),
-                preselected_partials=dict(self.partials)
+                preselected_partials=dict(self.partials),
+                function_map=self.function_map,
+                preselected_important=list(self.important)
             )
         except Exception as error:
             console.print(f'[red]File selector failed: {error}[/red]')
@@ -470,7 +474,8 @@ class CliPromptSession:
 
 def run_cli_prompt(root_dir, files, sys_prompt, editor_override=None,
                    important=None, partials=None, max_depth=100,
-                   ext_filters=None, exclude_dirs=None, ast_mode=False):
+                   ext_filters=None, exclude_dirs=None, ast_mode=False,
+                   function_map=False):
     """Collects a request through the CLI area. Returns None when cancelled."""
     session = CliPromptSession(
         root_dir,
@@ -482,6 +487,7 @@ def run_cli_prompt(root_dir, files, sys_prompt, editor_override=None,
         max_depth=max_depth,
         ext_filters=ext_filters,
         exclude_dirs=exclude_dirs,
-        ast_mode=ast_mode
+        ast_mode=ast_mode,
+        function_map=function_map
     )
     return session.run()

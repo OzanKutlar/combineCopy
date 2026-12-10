@@ -110,7 +110,7 @@ combineCopy --tfs on -f cs # explicitly on, even if the setting says otherwise
 The `off` word is only consumed when it appears on its own immediately after the flag, so `combineCopy --xml src/main.py` still treats the path as a path.
 
 > [!NOTE]
-> The one-shot flags `--system-only`, `--prompt-pipe`, `--mobile-doctor`, `--install-url-opener`, `--rehab-review` and `--force` have no paired off switch, since they have no saved default to override.
+> The one-shot flags `--system-only`, `--tasks`, `--prompt-pipe`, `--mobile-doctor`, `--install-url-opener`, `--rehab-review` and `--force` have no paired off switch, since they have no saved default to override.
 
 ### Path Targets
 
@@ -160,6 +160,7 @@ The `off` word is only consumed when it appears on its own immediately after the
 | `--rehab-journal` | Record quiz answers and blank outcomes to `~/.cc_rehab/journal.jsonl`. | false | none |
 | `--rehab-review` | Finish open blanks, retake missed quiz questions and list weak concepts, then exit. | false | none |
 | `--divide` | Enable Large Task Mode. Splits a sweeping request into sub-tasks tracked in `.cc_tasks.json`. | false | none |
+| `--tasks` | Open the [task manager](#task-manager) on `.cc_tasks.json` to work through a divided task, then exit. | false | none |
 | `--revert` | Run the apply listener, but reverse all incoming modifications. | false | -r |
 | `--cli` | Enable CLI Mode, allowing the LLM to output terminal commands in its payload. | false | none |
 | `--consult` | Enable the consultation phase, letting the AI ask anonymised knowledge questions of a larger external LLM. | false | none |
@@ -440,7 +441,7 @@ When any setting differs from its built-in default, a dim one-line banner names 
 
 Set `apply_ui` to `cli`, or pass `--apply-cli`, and the full-screen Textual apply interface is replaced with a command-line apply session. `--apply-tui` forces the full TUI back for one run.
 
-On launch, the CLI apply listener automatically reads the execution payload currently on your clipboard. If your clipboard is empty or updated, press `r` to reload.
+On launch, the CLI apply listener automatically reads the execution payload currently on your clipboard. If your clipboard is empty or updated, press `r` to reload. When it starts straight after a prompt was copied, it waits for `r` instead, so the prompt itself is never mistaken for a payload.
 
 When the payload carries a markdown message, a line under the pending files table says so. Press `i`, or type `md`, to read it rendered in the terminal.
 
@@ -487,6 +488,40 @@ Two rules keep this from doing something you did not ask for:
 - **One unrecognised character rejects the whole line.** `5x` does not select file 5 and then complain; it prints the usual `Unknown command` message and changes nothing.
 
 With chaining off, every line behaves exactly as it always has, including lines that would otherwise parse as a chain.
+
+---
+
+## Task Manager
+
+Large Task Mode (`--divide`) has the model split a sweeping request into sub-tasks. Each sub-task becomes its own combineCopy prompt, run in its own fresh chat. The task manager walks you through all of them in one session.
+
+It opens on its own when the apply listener catches a `TASK` payload. To come back to a split later:
+
+```bash
+combineCopy --tasks     # open the manager on .cc_tasks.json
+combineCopy --divide    # or let divide mode offer to resume
+```
+
+The normal rhythm is Enter, paste, `a`, commit:
+
+1. **Enter** copies the next pending task prompt and marks it `[/]` active.
+2. Paste it into a **fresh chat**, plan, approve, and copy the model's EXECUTION payload.
+3. **a** opens the apply listener for that task. Commit there and the task is marked `[x]` done, and you land back in the list on the next one.
+
+| Command | Does |
+| :--- | :--- |
+| Enter / `g` | Copy the selected task, or the next pending one |
+| `g <num>` | Copy a specific task, even one that is already done |
+| `<num>` | Select a task and show its sub-prompt and files |
+| `f` | Change the files of the selected task in the file selector |
+| `p` | Edit the sub-prompt of the selected task in your editor |
+| `a` | Run the apply listener for the active task. A commit marks it done |
+| `d [num]` | Toggle a task between done and pending |
+| `l` | Reprint the task table |
+| `?` | Show help |
+| `q` | Quit. Progress stays in `.cc_tasks.json` |
+
+If you apply changes but leave the listener without committing, you are asked whether to mark the task done. Task files written by older versions, which only carry a `completed` flag, still load.
 
 ---
 
