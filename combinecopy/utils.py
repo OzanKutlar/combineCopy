@@ -1218,8 +1218,125 @@ def get_files_recursive(directory, current_depth, max_depth, extensions, exclude
             
     return file_list
 
+def _run_repo_git(args: list, root_dir: str) -> tuple[int, str]:
+    """Runs one git query against root_dir, returning (returncode, stdout).
+
+    Never raises. A missing git binary, a timeout or any other failure is
+    reported as exit 128 with empty output, matching the convention used by
+    apply_core._run_git, so callers only need one failure path.
+    """
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["git"] + list(args),
+            cwd=root_dir,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        return result.returncode, (result.stdout or "").strip()
+    except Exception:
+        return 128, ""
+
+
+def _scrub_remote_url(url: str) -> str:
+    """Strips embedded credentials from a remote URL before it is displayed.
+
+    This header is pasted into an external model prompt, so a URL shaped like
+    https://user:token@host must never be forwarded verbatim.
+    """
+    if not url:
+        return url
+    if "://" not in url or "@" not in url:
+        return url
+    scheme, _, rest = url.partition("://")
+    if "@" not in rest:
+        return url
+    host_part = rest.rsplit("@", 1)[-1]
+    if not host_part:
+        return url
+    return f"{scheme}://{host_part}"
+
+
+_REPO_INFO_CACHE: dict = {}
+
+
+def detect_repo_info(root_dir: str) -> dict:
+    """Describes the repository that owns root_dir, for tree provenance headers.
+
+    Never raises. A directory outside a git repository degrades to a label built
+    from the folder name so callers always have something meaningful to print.
+    Results are memoised per absolute path so repeated prompt builds in one
+    session do not re-spawn git.
+    """
+    empty = {"label": "unknown", "remote": "", "branch": "", "commit": "", "is_git": False}
+    if not root_dir:
+        return empty
+
+    try:
+        abs_root = os.path.abspath(root_dir)
+    except Exception:
+        abs_root = str(root_dir)
+
+    cached = _REPO_INFO_CACHE.get(abs_root)
+    if cached is not None:
+        return dict(cached)
+
+    folder = os.path.basename(abs_root.rstrip("/\\")) or abs_root
+    info = {"label": folder, "remote": "", "branch": "", "commit": "", "is_git": False}
+
+    inside_code, inside_out = _run_repo_git(["rev-parse", "--is-inside-work-tree"], abs_root)
+    info["is_git"] = (inside_code == 0 and inside_out.lower() == "true")
+
+    if info["is_git"]:
+        _, branch = _run_repo_git(["rev-parse", "--abbrev-ref", "HEAD"], abs_root)
+        if branch and branch != "HEAD":
+            info["branch"] = branch
+        _, commit = _run_repo_git(["rev-parse", "--short", "HEAD"], abs_root)
+        if commit:
+            info["commit"] = commit
+        _, remote = _run_repo_git(["config", "--get", "remote.origin.url"], abs_root)
+        if not remote:
+            _, remote = _run_repo_git(["remote", "get-url", "origin"], abs_root)
+        if remote:
+            info["remote"] = _scrub_remote_url(remote)
+
+    _REPO_INFO_CACHE[abs_root] = dict(info)
+    return dict(info)
+
+
+def format_repo_header(root_dir: str) -> str:
+    """Builds the single provenance line placed above a generated AST tree.
+
+    Returns an empty string only when the label cannot be determined, so callers
+    can prefix unconditionally without producing a stray banner.
+    """
+    try:
+        info = detect_repo_info(root_dir)
+    except Exception:
+        return ""
+
+    label = info.get("label") or "unknown"
+    details = []
+    if info.get("remote"):
+        details.append(f"origin: {info['remote']}")
+    if info.get("branch"):
+        details.append(f"@ {info['branch']}")
+    if info.get("commit"):
+        details.append(info['commit'])
+
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"--- REPO: {label}{suffix} ---"
+
+
 def generate_tree_string(files, root_dir, include_signatures: bool = False) -> str:
-    """Generates a string representation of the directory tree, enriched with AST signatures if enabled."""
+    """Generates a string representation of the directory tree, enriched with AST signatures if enabled.
+
+    When at least one entry exists, a provenance header naming the source
+    repository is emitted above the tree.
+    """
     tree_dict = {}
     for f in files:
         rel_path = os.path.relpath(f, root_dir).replace("\\", "/")
@@ -1260,7 +1377,11 @@ def generate_tree_string(files, root_dir, include_signatures: bool = False) -> s
                 extension = "    " if is_last else "│   "
                 _build_lines(node[key], prefix + extension, current_path)
     _build_lines(tree_dict)
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if not body:
+        return ""
+    header = format_repo_header(root_dir)
+    return f"{header}\n{body}" if header else body
 
 def print_auto_summary(result: dict) -> None:
     """Prints a rich summary of modifications applied."""
